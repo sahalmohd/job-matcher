@@ -1,6 +1,7 @@
 (() => {
   const SCAN_INTERVAL = 3000;
   const seenJobs = new Set();
+  const isNewDetail = JobUrl.createDetailTracker();
 
   function extractJobCards() {
     const jobs = [];
@@ -22,7 +23,7 @@
 
       const title = titleEl?.textContent?.trim();
       const rawHref = titleEl?.href || titleEl?.closest('a')?.href;
-      const url = rawHref ? new URL(rawHref, window.location.origin).href : null;
+      const url = rawHref ? JobUrl.normalize(rawHref) : null;
       const company = companyEl?.textContent?.trim();
       const location = locationEl?.textContent?.trim();
 
@@ -62,7 +63,8 @@
       company: companyEl?.textContent?.trim() || '',
       location: locationEl?.textContent?.trim() || '',
       description: descEl?.textContent?.trim() || '',
-      url: window.location.href,
+      fullDescription: true,
+      url: JobUrl.normalize(window.location.href),
       platform: 'glassdoor',
     };
   }
@@ -73,13 +75,7 @@
 
     const payload = { type: 'JOBS_FOUND', source: 'glassdoor', jobs: [] };
 
-    if (detail && detail.description) {
-      const key = detail.url || detail.title;
-      if (!seenJobs.has('detail:' + key)) {
-        seenJobs.add('detail:' + key);
-        payload.jobs.push(detail);
-      }
-    }
+    if (isNewDetail(detail)) payload.jobs.push(detail);
 
     for (const card of cards) {
       payload.jobs.push(card);
@@ -92,8 +88,7 @@
 
   const observer = new MutationObserver(() => {
     const detail = extractJobDetail();
-    if (detail && detail.description && !seenJobs.has('enriched:' + detail.url)) {
-      seenJobs.add('enriched:' + detail.url);
+    if (isNewDetail(detail)) {
       chrome.runtime.sendMessage({
         type: 'JOBS_FOUND',
         source: 'glassdoor',
