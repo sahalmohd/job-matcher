@@ -78,6 +78,8 @@ function createChromeMock({ localData = {}, sessionData = {} } = {}) {
       async remove(tabId) {
         if (!tabs.has(tabId)) throw new Error(`No tab ${tabId}`);
         tabs.delete(tabId);
+        // Chrome reports every closed tab, including ones the extension closed.
+        for (const fn of listeners.tabRemoved) fn(tabId);
       },
       onRemoved: { addListener: (fn) => listeners.tabRemoved.push(fn) },
       _tabs: tabs,
@@ -87,7 +89,11 @@ function createChromeMock({ localData = {}, sessionData = {} } = {}) {
       onClicked: { addListener: (fn) => listeners.notificationClicked.push(fn) },
       onClosed: { addListener: (fn) => listeners.notificationClosed.push(fn) },
     },
-    action: { openPopup: () => {} },
+    action: {
+      openPopup: () => {},
+      setBadgeText: () => {},
+      setBadgeBackgroundColor: () => {},
+    },
   };
 
   return { chrome, listeners, alarms, tabs };

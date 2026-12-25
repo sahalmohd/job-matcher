@@ -35,17 +35,17 @@
         "https://www.linkedin.com/jobs/view/*",
         "https://www.linkedin.com/jobs/collections/*"
       ],
-      "js": ["content-scripts/linkedin.js"],
+      "js": ["lib/job-url.js", "content-scripts/linkedin.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://www.indeed.com/*"],
-      "js": ["content-scripts/indeed.js"],
+      "js": ["lib/job-url.js", "content-scripts/indeed.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://www.glassdoor.com/*"],
-      "js": ["content-scripts/glassdoor.js"],
+      "js": ["lib/job-url.js", "content-scripts/glassdoor.js"],
       "run_at": "document_idle"
     }
   ],

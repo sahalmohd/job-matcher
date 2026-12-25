@@ -19,6 +19,7 @@ function loadBackground(options = {}) {
 
   const exported = loadScripts(
     [
+      path.join(LIB_DIR, 'job-url.js'),
       path.join(LIB_DIR, 'vocab.js'),
       path.join(LIB_DIR, 'tfidf.js'),
       path.join(LIB_DIR, 'matcher.js'),

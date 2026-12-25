@@ -1,7 +1,10 @@
 (() => {
   const SCAN_INTERVAL = 2000;
   const seenJobs = new Set();
+  const isNewDetail = JobUrl.createDetailTracker();
   let lastUrl = '';
+  // Set once the background worker says what this tab is for.
+  let isScheduledScan = false;
 
   /**
    * Randomised delay around a base interval.
@@ -11,16 +14,6 @@
    */
   function jitter(baseMs, spread = 0.35) {
     return Math.round(baseMs * (1 + (Math.random() * 2 - 1) * spread));
-  }
-
-  function cleanJobUrl(raw) {
-    if (!raw) return raw;
-    try {
-      const u = new URL(raw);
-      return u.origin + u.pathname.replace(/\/$/, '');
-    } catch {
-      return raw.split('?')[0].replace(/\/$/, '');
-    }
   }
 
   function extractJobCards() {
@@ -74,7 +67,7 @@
 
       const title = titleEl?.textContent?.trim();
       const rawUrl = titleEl?.href || titleEl?.closest('a')?.href || card.querySelector('a')?.href;
-      const url = cleanJobUrl(rawUrl);
+      const url = JobUrl.normalize(rawUrl);
       const company = companyEl?.textContent?.trim();
       const location = locationEl?.textContent?.trim();
 
@@ -95,7 +88,7 @@
     if (jobs.length === 0) {
       const allLinks = document.querySelectorAll('a[href*="/jobs/view/"]');
       for (const link of allLinks) {
-        const url = cleanJobUrl(link.href);
+        const url = JobUrl.normalize(link.href);
         if (!url || seenJobs.has(url)) continue;
         const title = link.textContent?.trim();
         if (!title || title.length < 3) continue;
@@ -172,17 +165,21 @@
     const description = descEl.textContent?.trim() || '';
     if (description.length < 10) return null;
 
+    // The address bar first: it follows the selected job (currentJobId), while
+    // the canonical link can be left over from the page originally loaded.
     let jobUrl = window.location.href;
-    const canonLink = document.querySelector('link[rel="canonical"]');
-    if (canonLink?.href) jobUrl = canonLink.href;
-    jobUrl = cleanJobUrl(jobUrl);
+    if (!JobUrl.identifiesJob(jobUrl)) {
+      const canonLink = document.querySelector('link[rel="canonical"]');
+      if (JobUrl.identifiesJob(canonLink?.href)) jobUrl = canonLink.href;
+    }
 
     return {
       title: titleEl?.textContent?.trim() || '',
       company: companyEl?.textContent?.trim() || '',
       location: locationEl?.textContent?.trim() || '',
       description,
-      url: jobUrl,
+      fullDescription: true,
+      url: JobUrl.normalize(jobUrl),
       platform: 'linkedin',
     };
   }
@@ -218,13 +215,7 @@
     const detail = extractJobDetail();
     const jobs = [];
 
-    if (detail && detail.description) {
-      const key = detail.url || detail.title;
-      if (!seenJobs.has('detail:' + key)) {
-        seenJobs.add('detail:' + key);
-        jobs.push(detail);
-      }
-    }
+    if (isNewDetail(detail)) jobs.push(detail);
 
     for (const card of cards) {
       jobs.push(card);
@@ -296,13 +287,7 @@
       const cards = extractJobCards();
       const detail = extractJobDetail();
 
-      if (detail && detail.description) {
-        const key = detail.url || detail.title;
-        if (!seenJobs.has('detail:' + key)) {
-          seenJobs.add('detail:' + key);
-          allJobs.push(detail);
-        }
-      }
+      if (isNewDetail(detail)) allJobs.push(detail);
 
       for (const card of cards) {
         allJobs.push(card);
@@ -345,13 +330,7 @@
       clearTimeout(watchDetailPanel._timer);
       watchDetailPanel._timer = setTimeout(() => {
         const detail = extractJobDetail();
-        if (detail && detail.description) {
-          const key = detail.url || detail.title;
-          if (!seenJobs.has('enriched:' + key)) {
-            seenJobs.add('enriched:' + key);
-            sendJobs([detail]);
-          }
-        }
+        if (isNewDetail(detail)) sendJobs([detail]);
       }, 500);
     });
 
@@ -389,7 +368,10 @@
     const mode = (!chrome.runtime.lastError && response && response.mode) || 'interactive';
 
     if (mode === 'enrich') return runEnrichMode();
-    if (mode === 'scan') return runScheduledScanMode();
+    if (mode === 'scan') {
+      isScheduledScan = true;
+      return runScheduledScanMode();
+    }
     runInteractiveMode();
   });
 })();

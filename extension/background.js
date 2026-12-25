@@ -1,4 +1,4 @@
-importScripts('lib/vocab.js', 'lib/tfidf.js', 'lib/matcher.js');
+importScripts('lib/job-url.js', 'lib/vocab.js', 'lib/tfidf.js', 'lib/matcher.js');
 
 const STORAGE_KEYS = {
   RESUME_TEXT: 'resumeText',
@@ -64,15 +64,7 @@ function withMatchesLock(fn) {
   return run;
 }
 
-function normalizeJobUrl(url) {
-  if (!url) return '';
-  try {
-    const u = new URL(url);
-    return u.origin + u.pathname.replace(/\/$/, '');
-  } catch {
-    return url.split('?')[0].replace(/\/$/, '');
-  }
-}
+const normalizeJobUrl = JobUrl.normalize;
 
 // Single message listener for all extension messaging
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -113,9 +105,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'CLEAR_MATCHES') {
-    chrome.storage.local.set({ [STORAGE_KEYS.MATCHES]: [] }, () => {
-      sendResponse({ status: 'ok' });
-    });
+    clearMatches().then(() => sendResponse({ status: 'ok' }));
     return true;
   }
 
@@ -225,62 +215,41 @@ async function rescoreAllMatches() {
     }
 
     const { settings } = await getSettings();
-    const matches = await getStoredMatches();
-    if (matches.length === 0) {
-      console.warn('[JM Rescore] No matches in storage');
-      return { error: 'No matches to re-score' };
-    }
+    const resumeKey = fingerprint(resumeText);
 
-    console.log(`[JM Rescore] Re-scoring ${matches.length} matches`);
+    const outcome = await withMatchesLock(async () => {
+      const matches = await getStoredMatches();
+      if (matches.length === 0) return { error: 'No matches to re-score' };
 
-    for (const match of matches) {
-      if (match.job?.url) {
-        match.job.url = normalizeJobUrl(match.job.url);
-      }
-    }
+      const jobs = matches.map((m) => ({ ...m.job, url: JobUrl.forJob(m.job) }));
 
-    // Score in one batch so IDF is built across the whole set, matching how
-    // scan-time scoring works. Scoring each match on its own gave every job a
-    // two-document corpus and a meaningless IDF.
-    const results = JobMatcher.scoreBatch(
-      resumeText,
-      matches.map((m) => m.job || {}),
-      { weights: settings.weights }
-    );
+      // One batch, so IDF is built across the whole set as it is in a scan.
+      const results = JobMatcher.scoreBatch(resumeText, jobs, { weights: settings.weights });
 
-    let updated = 0;
-    results.forEach((result, i) => {
-      const match = matches[i];
-      if (!result.scoreable) {
-        console.log(`[JM Rescore] Skipping "${match.job?.title}": ${result.reason}`);
-        return;
-      }
+      let updated = 0;
+      const rescored = matches.map((match, i) => {
+        const next = { ...match, job: jobs[i] };
+        if (!results[i].scoreable) return next;
+        updated++;
 
-      match.localScore = result.score;
-      match.lexicalScore = result.lexicalScore;
-      match.skillScore = result.skillScore;
-      match.matchedSkills = result.matchedSkills;
-      match.missingSkills = result.missingSkills;
+        // An AI score made against a different resume no longer applies. Rows
+        // from before the resume was recorded get the benefit of the doubt.
+        const staleAi = match.resumeKey != null && match.resumeKey !== resumeKey;
+        return applyLocalScore(staleAi ? withoutAiScore(next) : next, results[i]);
+      });
 
-      // The local score changed, so any previously blended hybrid score is
-      // stale. Re-blend against the retained LLM score rather than overwriting
-      // `score` with the local value while leaving llmScore on the row — that
-      // made the popup render "Local X% + LLM Y%" beside an unrelated third
-      // number and silently discarded the LLM's contribution.
-      if (match.llmScore != null) {
-        match.score = blendHybridScore(result.score, match.llmScore, settings);
-      } else {
-        match.score = result.score;
-      }
-
-      updated++;
+      await saveMatches(sortMatches(rescored));
+      return { updated, unjudged: rescored.filter((m) => m.resumeKey !== resumeKey || m.llmScore == null) };
     });
 
-    matches.sort((a, b) => (b.score || 0) - (a.score || 0));
-    await saveMatches(matches);
+    if (outcome.error) return outcome;
 
-    console.log(`[JM Rescore] Done — ${updated}/${matches.length} matches re-scored`);
-    return { status: 'ok', updated };
+    if (settings.llmEnabled && settings.serverUrl) {
+      await judgeStoredMatches(outcome.unjudged, resumeText, settings);
+    }
+
+    console.log(`[JM Rescore] Done — ${outcome.updated} matches re-scored`);
+    return { status: 'ok', updated: outcome.updated };
   } catch (err) {
     console.error('[JM Rescore] Fatal error:', err);
     return { error: err.message || 'Unknown error during re-scoring' };
@@ -317,11 +286,12 @@ async function getStoredMatches() {
 }
 
 /**
- * Full LinkedIn descriptions run 5-15KB each. Retaining them for 200 matches
- * can alone approach the 10MB storage.local quota, and nothing in the UI shows
- * more than an excerpt.
+ * Full descriptions run 5-15KB each, so they are capped to stay well inside
+ * the 10MB storage.local quota (200 matches at 6KB is about 1.2MB). The cap is
+ * generous because re-scoring works from this stored text: cutting it short
+ * would drop requirements and change the score.
  */
-const STORED_DESCRIPTION_CHARS = 1200;
+const STORED_DESCRIPTION_CHARS = 6000;
 
 function trimMatchForStorage(match) {
   const description = match.job?.description;
@@ -402,7 +372,7 @@ async function ingestJobs(jobs, source, { origin = 'interactive' } = {}) {
     return 0;
   }
 
-  const jobsWithContent = jobs.filter((j) => {
+  const jobsWithContent = dedupeJobs(jobs).filter((j) => {
     const hasDesc = j.description && j.description.length > 20;
     const hasMeta = j.title && j.title.length > 2;
     return hasDesc || hasMeta;
@@ -414,79 +384,210 @@ async function ingestJobs(jobs, source, { origin = 'interactive' } = {}) {
   console.log(`${tag} scored ${results.length}/${jobsWithContent.length} jobs`);
   if (results.length === 0) return 0;
 
-  // Everything from here mutates stored matches, so it runs inside the queue.
-  return withMatchesLock(async () => {
-    const existingMatches = await getStoredMatches();
-    const existingByUrl = new Map(existingMatches.map((m) => [normalizeJobUrl(m.job.url), m]));
+  const resumeKey = fingerprint(resumeText);
+  const epoch = matchesEpoch;
 
-    let newMatches = [];
+  const { fresh, rescored, updatedCount } = await withMatchesLock(async () => {
+    const stored = new Map((await getStoredMatches()).map((m) => [JobUrl.key(m.job), m]));
+    const fresh = [];
+    const rescored = [];
     let updatedCount = 0;
 
     for (const r of results) {
-      const normUrl = normalizeJobUrl(r.job.url);
-      const existing = existingByUrl.get(normUrl);
-      if (existing) {
-        existingByUrl.set(normUrl, {
-          ...existing,
-          score: r.score,
-          lexicalScore: r.lexicalScore,
-          skillScore: r.skillScore,
-          matchedSkills: r.matchedSkills,
-          missingSkills: r.missingSkills,
-          job: { ...existing.job, ...r.job },
-        });
-        updatedCount++;
-      } else {
-        newMatches.push(r);
+      const key = JobUrl.key(r.job);
+      const existing = stored.get(key);
+
+      if (!existing) {
+        const match = {
+          ...r,
+          matchedAt: new Date().toISOString(),
+          ...(origin === 'scan' ? { fromScheduledScan: true } : {}),
+        };
+        stored.set(key, match);
+        fresh.push(match);
+        continue;
       }
-    }
 
-    if (newMatches.length > 0 && settings.llmEnabled && settings.serverUrl) {
-      newMatches = await enhanceWithBackendScoring(newMatches, resumeText, settings);
-    }
+      const job = mergeJob(existing.job, r.job);
+      updatedCount++;
 
-    const timestamped = newMatches.map((m) => ({
-      ...m,
-      matchedAt: new Date().toISOString(),
-      ...(origin === 'scan' ? { fromScheduledScan: true } : {}),
-    }));
-
-    const allMatches = [...timestamped, ...existingByUrl.values()]
-      .sort((a, b) => (b.score || 0) - (a.score || 0))
-      .slice(0, MAX_STORED_MATCHES);
-    await saveMatches(allMatches);
-
-    const notifiable = newMatches.filter((m) => m.score >= threshold);
-
-    if (notifiable.length > 0 && settings.notificationsEnabled) {
-      for (const match of notifiable.slice(0, NOTIFICATION_LIMIT)) {
-        showNotification(match);
+      if (sameDescription(existing.job, job)) {
+        // Nothing new to judge: refresh the listing details, keep the scores.
+        stored.set(key, { ...existing, job });
+        continue;
       }
-      if (notifiable.length > NOTIFICATION_LIMIT) {
-        showNotification({
-          job: { title: `+${notifiable.length - NOTIFICATION_LIMIT} more matches found` },
-          score: notifiable[notifiable.length - 1].score,
-        });
-      }
+
+      // The description changed, so every score made from the old one is stale.
+      const match = applyLocalScore({ ...withoutAiScore(existing), job }, r);
+      stored.set(key, match);
+      rescored.push(match);
     }
 
-    if (notifiable.length > 0 && settings.emailEnabled && settings.emailAddress) {
-      queueEmailNotification(notifiable, settings);
-    }
-
-    if (newMatches.length > 0 && settings.serverUrl) {
-      persistToServer(newMatches, settings.serverUrl);
-    }
-
-    const totalChanged = newMatches.length + updatedCount;
-    if (totalChanged > 0) {
-      chrome.action.setBadgeText({ text: String(totalChanged) });
-      chrome.action.setBadgeBackgroundColor({ color: '#10B981' });
-      setTimeout(() => chrome.action.setBadgeText({ text: '' }), 10000);
-    }
-
-    return totalChanged;
+    await saveMatches(sortMatches([...stored.values()]).slice(0, MAX_STORED_MATCHES));
+    return { fresh, rescored, updatedCount };
   });
+
+  // Local scores are already saved, so matches show up while the (much slower)
+  // backend works, and the write lock is not held for its duration.
+  let newMatches = fresh;
+  const toJudge = [...fresh, ...rescored];
+  if (toJudge.length > 0 && settings.llmEnabled && settings.serverUrl) {
+    const judged = await judgeStoredMatches(toJudge, resumeText, settings, { resumeKey, epoch });
+    const byKey = new Map(judged.map((m) => [JobUrl.key(m.job), m]));
+    newMatches = fresh.map((m) => byKey.get(JobUrl.key(m.job)) || m);
+  }
+
+  const notifiable = sortMatches(newMatches.filter((m) => m.score >= threshold));
+
+  if (notifiable.length > 0 && settings.notificationsEnabled) {
+    for (const match of notifiable.slice(0, NOTIFICATION_LIMIT)) {
+      showNotification(match);
+    }
+    if (notifiable.length > NOTIFICATION_LIMIT) {
+      showNotification({
+        job: { title: `+${notifiable.length - NOTIFICATION_LIMIT} more matches found` },
+        score: notifiable[notifiable.length - 1].score,
+      });
+    }
+  }
+
+  if (notifiable.length > 0 && settings.emailEnabled && settings.emailAddress) {
+    queueEmailNotification(notifiable, settings);
+  }
+
+  if (newMatches.length > 0 && settings.serverUrl) {
+    persistToServer(newMatches, settings.serverUrl);
+  }
+
+  const totalChanged = newMatches.length + updatedCount;
+  if (totalChanged > 0) {
+    chrome.action.setBadgeText({ text: String(totalChanged) });
+    chrome.action.setBadgeBackgroundColor({ color: '#10B981' });
+    setTimeout(() => chrome.action.setBadgeText({ text: '' }), 10000);
+  }
+
+  return totalChanged;
+}
+
+function sortMatches(matches) {
+  return [...matches].sort((a, b) => (b.score || 0) - (a.score || 0));
+}
+
+/** Bumped when the user clears matches, so in-flight work does not restore them. */
+let matchesEpoch = 0;
+
+function clearMatches() {
+  matchesEpoch++;
+  return withMatchesLock(() => saveMatches([]));
+}
+
+/** Short stable hash (FNV-1a), used to tell which resume a score was made with. */
+function fingerprint(text) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+/**
+ * Combine two sightings of one job without losing information. A search card
+ * carries a snippet or nothing, so it must never replace a full description.
+ */
+function mergeJob(known, seen) {
+  const merged = { ...known };
+  for (const [field, value] of Object.entries(seen)) {
+    if (value != null && value !== '') merged[field] = value;
+  }
+
+  const seenText = seen.description || '';
+  const knownText = known.description || '';
+  const keepKnown = known.fullDescription
+    ? !seen.fullDescription || !seenText
+    : !seen.fullDescription && knownText.length >= seenText.length;
+
+  const source = keepKnown ? known : seen;
+  merged.description = source.description || '';
+  for (const field of ['fullDescription', 'descriptionTruncated', 'descriptionLength']) {
+    if (source[field] === undefined) delete merged[field];
+    else merged[field] = source[field];
+  }
+  return merged;
+}
+
+/** Compare descriptions, allowing for the stored copy having been truncated. */
+function sameDescription(a, b) {
+  const text = (job) => (job.description || '').slice(0, STORED_DESCRIPTION_CHARS);
+  const length = (job) => job.descriptionLength ?? (job.description || '').length;
+  return length(a) === length(b) && text(a) === text(b);
+}
+
+/** One entry per job: a page often reports the same job as a card and a detail. */
+function dedupeJobs(jobs) {
+  const byKey = new Map();
+  for (const raw of jobs) {
+    const job = { ...raw, url: JobUrl.forJob(raw) };
+    const key = JobUrl.key(job);
+    const known = byKey.get(key);
+    byKey.set(key, known ? mergeJob(known, job) : job);
+  }
+  return [...byKey.values()];
+}
+
+/** Record a local score. A backend score, when there is one, stays the headline. */
+function applyLocalScore(match, result) {
+  return {
+    ...match,
+    lexicalScore: result.lexicalScore,
+    skillScore: result.skillScore,
+    matchedSkills: result.matchedSkills,
+    missingSkills: result.missingSkills,
+    penalty: result.penalty,
+    penaltyReasons: result.penaltyReasons,
+    localScore: result.score,
+    score: match.llmScore ?? match.semanticScore ?? result.score,
+  };
+}
+
+function withoutAiScore(match) {
+  const {
+    llmScore, llmRationale, llmKeyStrengths, llmGaps, llmModel,
+    semanticScore, scorer, resumeKey, ...rest
+  } = match;
+  return rest;
+}
+
+/**
+ * Score matches on the backend, then fold the results into whatever is stored
+ * by the time it answers.
+ */
+async function judgeStoredMatches(matches, resumeText, settings, { resumeKey, epoch } = {}) {
+  if (matches.length === 0) return matches;
+  const startedAt = epoch ?? matchesEpoch;
+
+  const judged = (await enhanceWithBackendScoring(matches, resumeText, settings))
+    .map((m) => (m.semanticScore != null || m.llmScore != null
+      ? { ...m, resumeKey: resumeKey ?? fingerprint(resumeText) }
+      : m));
+
+  await withMatchesLock(async () => {
+    if (matchesEpoch !== startedAt) return; // Cleared while we were waiting.
+
+    const stored = new Map((await getStoredMatches()).map((m) => [JobUrl.key(m.job), m]));
+    for (const match of judged) {
+      const key = JobUrl.key(match.job);
+      const current = stored.get(key);
+      // The job gained a different description meanwhile; that sighting is
+      // being judged separately.
+      if (current && !sameDescription(current.job, match.job)) continue;
+      // Rows missing here fell off the end of the list on their local score;
+      // the backend's score may earn them a place.
+      stored.set(key, current ? { ...match, job: current.job } : match);
+    }
+    await saveMatches(sortMatches([...stored.values()]).slice(0, MAX_STORED_MATCHES));
+  });
+
+  return judged;
 }
 
 function handleJobsFound(jobs, source) {
@@ -495,17 +596,6 @@ function handleJobsFound(jobs, source) {
 
 function handleJobsFoundFromScan(jobs, source) {
   return ingestJobs(jobs, source, { origin: 'scan' });
-}
-
-/** Single definition of how a local score and an LLM score combine. */
-function blendHybridScore(localScore, llmScore, settings) {
-  const llmWeight = settings.llmWeight ?? 0.3;
-  return Math.round(((1 - llmWeight) * localScore + llmWeight * llmScore) * 100) / 100;
-}
-
-/** Stable identifier for a job within one batch. */
-function jobKey(job, index) {
-  return job && job.url ? normalizeJobUrl(job.url) : `idx-${index}`;
 }
 
 /**
@@ -522,7 +612,7 @@ function jobKey(job, index) {
 async function enhanceWithBackendScoring(matches, resumeText, settings) {
   if (matches.length === 0) return matches;
 
-  const payload = matches.map((m, i) => ({ ...m.job, id: jobKey(m.job, i) }));
+  const payload = matches.map((m) => ({ ...m.job, id: JobUrl.key(m.job) }));
 
   try {
     const res = await fetch(`${settings.serverUrl}/api/score`, {
@@ -540,16 +630,19 @@ async function enhanceWithBackendScoring(matches, resumeText, settings) {
     const data = await res.json();
     const byId = new Map((data.results || []).map((r) => [r.id, r]));
 
-    const enhanced = matches.map((match, i) => {
-      const result = byId.get(jobKey(match.job, i));
+    return matches.map((match) => {
+      const result = byId.get(JobUrl.key(match.job));
       if (!result || result.finalScore == null) return match;
+      // Only the leaders get an AI judgement. An embedding score must not
+      // replace one a job already has.
+      if (result.llmScore == null && match.llmScore != null) return match;
 
       return {
         ...match,
         // The backend's judged score is the headline number; the local score is
         // kept so the popup can show where it came from.
         score: result.finalScore,
-        localScore: match.score,
+        localScore: match.localScore ?? match.score,
         semanticScore: result.stage1Score ?? null,
         llmScore: result.llmScore ?? null,
         llmRationale: result.rationale || null,
@@ -559,12 +652,9 @@ async function enhanceWithBackendScoring(matches, resumeText, settings) {
         scorer: result.scorer || 'embeddings',
       };
     });
-
-    enhanced.sort((a, b) => b.score - a.score);
-    return enhanced;
   } catch (err) {
     console.warn(`[JM Score] Backend scoring unavailable (${err.message}); keeping local scores`);
-    return matches.map((m) => ({ ...m, scorer: 'local' }));
+    return matches.map((m) => (m.llmScore == null ? { ...m, scorer: 'local' } : m));
   }
 }
 
@@ -573,10 +663,29 @@ async function checkLLMStatus(serverUrl) {
     const url = serverUrl || DEFAULTS.settings.serverUrl;
     const res = await fetch(`${url}/api/score/status`);
     if (!res.ok) return { available: false, error: `Server returned ${res.status}` };
-    return await res.json();
+    return summariseBackendStatus(await res.json());
   } catch {
     return { available: false, error: 'Backend server unreachable' };
   }
+}
+
+/**
+ * Reduce /api/score/status to what the popup shows. Scoring needs both the chat
+ * and the embedding model, so the first one with a problem is the one reported.
+ */
+function summariseBackendStatus({ chat = {}, embeddings = {} }) {
+  const models = [chat, embeddings];
+  const down = models.find((m) => !m.available);
+  const missing = models.find((m) => !m.modelReady);
+  const problem = down || missing;
+
+  return {
+    available: !down,
+    modelReady: !problem,
+    configuredModel: [chat.configuredModel, embeddings.configuredModel].filter(Boolean).join(' + '),
+    hint: problem?.hint || null,
+    error: problem?.error || null,
+  };
 }
 
 async function scoreOneJob(job) {
@@ -796,8 +905,11 @@ function buildLinkedInSearchUrl(profile, page = 0) {
  * budget used to go to whatever LinkedIn happened to list first. Scoring the
  * card text (title plus whatever snippet we have) costs nothing and puts the
  * budget on the jobs most likely to be worth fetching in full.
+ *
+ * Cards usually have a title and nothing else, which is too little for the
+ * scorer, so how well the title fits the resume and the search leads.
  */
-function prioritiseForEnrichment(cardJobs, resumeText, settings, limit) {
+function prioritiseForEnrichment(cardJobs, resumeText, settings, limit, keywords = '') {
   const candidates = cardJobs.filter((j) => j.url && j.url.includes('/jobs/view/'));
   if (candidates.length === 0) return [];
 
@@ -805,12 +917,23 @@ function prioritiseForEnrichment(cardJobs, resumeText, settings, limit) {
   // watchdog or a closed tab, and the jobs most worth having should already be
   // fetched by then.
   const scored = JobMatcher.scoreBatch(resumeText, candidates, { weights: settings.weights });
+  const wanted = new Set(TFIDF.tokenize(`${resumeText}\n${keywords}`));
 
   return candidates
-    .map((job, i) => ({ job, score: scored[i].scoreable ? scored[i].score : 0 }))
+    .map((job, i) => ({
+      job,
+      score: 0.6 * titleRelevance(job.title, wanted) + 0.4 * (scored[i].score || 0),
+    }))
     .sort((a, b) => b.score - a.score)
     .slice(0, limit)
     .map((entry) => entry.job);
+}
+
+/** Percentage of a title's words that appear in the resume or search keywords. */
+function titleRelevance(title, wanted) {
+  const words = [...new Set(TFIDF.tokenize(title || ''))];
+  if (words.length === 0) return 0;
+  return (100 * words.filter((w) => wanted.has(w)).length) / words.length;
 }
 
 // ============================================================
@@ -821,7 +944,7 @@ function prioritiseForEnrichment(cardJobs, resumeText, settings, limit) {
 // window — when it was, the in-flight scan's tab was orphaned, its promises
 // never settled, and scanStatus stayed on 'scanning' forever with no way back
 // except reinstalling. Coordination state now lives in chrome.storage.session
-// so a fresh worker can find an interrupted scan and either resume or end it.
+// so a fresh worker can find an interrupted scan and end it cleanly.
 // ============================================================
 
 const SESSION_KEYS = {
@@ -839,6 +962,43 @@ const SCAN_STALL_MS = 4 * 60 * 1000;
 const pendingScanTabs = new Map();
 const pendingEnrichTabs = new Map();
 const scanTabToProfile = new Map();
+
+// The scan this worker is running, if any. Ending a scan from outside (its tab
+// was closed, the watchdog fired) sets `cancelled` so its loop stops too.
+let activeScan = null;
+
+class ScanCancelled extends Error {}
+
+function throwIfCancelled(scan) {
+  if (scan.cancelled) throw new ScanCancelled(scan.cancelled);
+}
+
+/** Stop the running scan loop, releasing anything it is waiting on. */
+function cancelActiveScan(profileId, reason) {
+  if (!activeScan || activeScan.profileId !== profileId) return;
+  activeScan.cancelled = reason;
+  for (const pending of [...pendingScanTabs.values(), ...pendingEnrichTabs.values()]) {
+    clearTimeout(pending.timeout);
+    pending.resolve(null);
+  }
+  pendingScanTabs.clear();
+  pendingEnrichTabs.clear();
+}
+
+/**
+ * Close the scan's own tab. The tab is disowned first: closing it fires
+ * tabs.onRemoved, which would otherwise read as the user closing it mid-scan.
+ */
+async function closeScanTab(tabId) {
+  await setScanState({ tabId: null });
+  scanTabToProfile.delete(tabId);
+  await clearTabMode(tabId);
+  try {
+    await chrome.tabs.remove(tabId);
+  } catch {
+    // Already gone.
+  }
+}
 
 async function getScanState() {
   const data = await chrome.storage.session.get(SESSION_KEYS.SCAN_STATE);
@@ -899,14 +1059,8 @@ async function acquireScanLock(profileId) {
 
 /** Close an interrupted scan's tab and leave its status in a terminal state. */
 async function finalizeInterruptedScan(state, reason) {
-  if (state.tabId != null) {
-    try {
-      await chrome.tabs.remove(state.tabId);
-    } catch {
-      // Tab already gone.
-    }
-    await clearTabMode(state.tabId);
-  }
+  cancelActiveScan(state.profileId, reason);
+  if (state.tabId != null) await closeScanTab(state.tabId);
 
   if (state.profileId) {
     await setScanStatus(state.profileId, {
@@ -926,6 +1080,7 @@ async function finalizeInterruptedScan(state, reason) {
  * and report it rather than leaving the UI spinning.
  */
 async function recoverInterruptedScan() {
+  if (activeScan) return; // This worker's own scan is running, not a leftover.
   const state = await getScanState();
   if (!state || state.phase === 'done') return;
 
@@ -996,6 +1151,9 @@ async function runScheduledScan(profileId) {
     return { status: 'skipped', reason: lock.reason };
   }
 
+  const scan = { profileId, cancelled: null };
+  activeScan = scan;
+
   const startTime = Date.now();
   await setScanStatus(profileId, {
     state: 'scanning',
@@ -1006,14 +1164,16 @@ async function runScheduledScan(profileId) {
   });
 
   const keepalive = setInterval(() => {
+    if (scan.cancelled) return;
     chrome.storage.local.set({ _jm_keepalive: Date.now() });
     // Refresh the state timestamp so the watchdog can tell a slow scan from a
     // dead one.
     setScanState({ heartbeat: Date.now() });
   }, 20000);
 
+  let tab = null;
   try {
-    const tab = await chrome.tabs.create({
+    tab = await chrome.tabs.create({
       url: buildLinkedInSearchUrl(profile, 0),
       active: false,
     });
@@ -1045,6 +1205,7 @@ async function runScheduledScan(profileId) {
         });
 
         await sleep(jitter(2000));
+        throwIfCancelled(scan);
         await setTabMode(tab.id, 'scan', profileId);
         try {
           await chrome.tabs.update(tab.id, { url: buildLinkedInSearchUrl(profile, page) });
@@ -1061,6 +1222,7 @@ async function runScheduledScan(profileId) {
 
         pendingScanTabs.set(tab.id, { resolve, timeout });
       });
+      throwIfCancelled(scan);
 
       let added = 0;
       for (const job of pageJobs) {
@@ -1079,14 +1241,10 @@ async function runScheduledScan(profileId) {
       if (added === 0) break;
     }
 
-    scanTabToProfile.delete(tab.id);
     console.log(`[JM Scan] Phase 1 complete: ${cardJobs.length} unique card jobs`);
 
     if (cardJobs.length === 0) {
-      try { await chrome.tabs.remove(tab.id); } catch {}
-      await clearTabMode(tab.id);
-      clearInterval(keepalive);
-      chrome.storage.local.remove('_jm_keepalive');
+      await closeScanTab(tab.id);
       await clearScanState();
       const elapsed = Math.round((Date.now() - startTime) / 1000);
       await setScanStatus(profileId, {
@@ -1106,7 +1264,7 @@ async function runScheduledScan(profileId) {
     const resumeForRanking = await getResumeText();
     const { settings: rankSettings } = await getSettings();
     const toEnrich = resumeForRanking
-      ? prioritiseForEnrichment(cardJobs, resumeForRanking, rankSettings, ENRICH_LIMIT)
+      ? prioritiseForEnrichment(cardJobs, resumeForRanking, rankSettings, ENRICH_LIMIT, profile.keywords)
       : cardJobs.filter((j) => j.url && j.url.includes('/jobs/view/')).slice(0, ENRICH_LIMIT);
 
     await setScanStatus(profileId, {
@@ -1133,10 +1291,12 @@ async function runScheduledScan(profileId) {
       // Pause between detail-page loads. Fifteen back-to-back navigations at a
       // fixed cadence is a recognisable automation signature.
       if (i > 0) await sleep(jitter(1200));
+      throwIfCancelled(scan);
 
       const detail = await enrichJobWithDetail(
         tab.id, cardJob, profileId, i, toEnrich.length, startTime
       );
+      throwIfCancelled(scan);
 
       if (detail && detail.description && detail.description.length >= 10) {
         enrichedCount++;
@@ -1151,17 +1311,17 @@ async function runScheduledScan(profileId) {
             company: detail.company || enrichedJobs[idx].company,
             location: detail.location || enrichedJobs[idx].location,
             description: detail.description,
+            fullDescription: true,
             url: detail.url || enrichedJobs[idx].url,
           };
         }
       }
     }
 
-    try { await chrome.tabs.remove(tab.id); } catch {}
-    await clearTabMode(tab.id);
+    await closeScanTab(tab.id);
 
     // Phase 3: score all jobs
-    await setScanState({ phase: 'scoring', tabId: null });
+    await setScanState({ phase: 'scoring' });
     await setScanStatus(profileId, {
       state: 'scanning',
       step: 'scoring',
@@ -1193,25 +1353,30 @@ async function runScheduledScan(profileId) {
       elapsed,
     });
 
-    clearInterval(keepalive);
-    chrome.storage.local.remove('_jm_keepalive');
     await clearScanState();
     return { status: 'ok', jobsFound: enrichedJobs.length, enrichedCount, matchCount, elapsed };
   } catch (err) {
-    clearInterval(keepalive);
-    chrome.storage.local.remove('_jm_keepalive');
+    // Whoever cancelled the scan has already closed its tab, released the lock
+    // and recorded why. Another scan may hold the lock by now.
+    if (err instanceof ScanCancelled) {
+      // A state write already in flight when the lock was released can leave
+      // an ownerless record behind, which would block the next scan.
+      const leftover = await getScanState();
+      if (leftover && !leftover.profileId) await clearScanState();
+      return { error: `Scan stopped: ${err.message}` };
+    }
 
     // Release the tab and the lock, or the next scheduled scan is blocked
     // until the stall timeout expires.
-    const state = await getScanState();
-    if (state && state.tabId != null) {
-      try { await chrome.tabs.remove(state.tabId); } catch {}
-      await clearTabMode(state.tabId);
-    }
+    if (tab) await closeScanTab(tab.id);
     await clearScanState();
 
     await setScanStatus(profileId, { state: 'error', error: err.message, progress: 0 });
     return { error: err.message };
+  } finally {
+    clearInterval(keepalive);
+    chrome.storage.local.remove('_jm_keepalive');
+    if (activeScan === scan) activeScan = null;
   }
 }
 

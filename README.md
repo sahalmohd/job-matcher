@@ -163,6 +163,7 @@ job-matcher/
 │   │   ├── options.html       # Full options page
 │   │   └── options.js         # Options logic
 │   ├── lib/
+│   │   ├── job-url.js            # One stable identity per job, per site
 │   │   ├── vocab.js           # Skill vocabulary (single source of truth)
 │   │   ├── tfidf.js           # Lexical similarity (IDF-weighted coverage)
 │   │   ├── matcher.js         # Job scoring engine
